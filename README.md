@@ -4,15 +4,16 @@
 [![rank](https://make.fun/badge/predicted-crypto-week-02/scrapertweeter3-prog/vaultline-momentum-bot/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 [![reward](https://make.fun/badge/predicted-crypto-week-02/scrapertweeter3-prog/vaultline-momentum-bot/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
-# predicted-crypto-week-02 entry (BTC-USD long/flat trend bot)
+# predicted-crypto-week-02 entry (BTC/ETH/SOL-USD long/flat trend bot)
 
 ## Strategy
 
-- Feed: Kraken public 1-hour OHLC for BTC-USD, using closed candles only.
-- Indicator: 24-candle simple moving average (SMA24) of closes, and the 24-hour return.
-- Entry: when the latest closed close is above SMA24 and the 24h return is positive, buy BTC-USD spot with at most 20% of account equity.
-- Exit: when the latest closed close falls back below SMA24, sell the exact quantity held (full close).
-- Otherwise hold. Spot only, no leverage, no perpetuals.
+- Universe: three crypto spot symbols, no leverage, no perpetuals: BTC-USD (Kraken XBTUSD), ETH-USD (Kraken ETHUSD), SOL-USD (Kraken SOLUSD).
+- Feed: Kraken public 1-hour OHLC per symbol, using closed candles only.
+- Indicator: 24-candle simple moving average (SMA24) of closes, and the 24-hour return. Evaluated independently for each symbol every pass.
+- Entry: when the symbol's latest closed close is above its SMA24 and its 24h return is positive and the symbol is flat, buy that symbol spot with 25% of account equity (per-order cap on the platform): qty = 0.25 * equity / last close, rounded down to 6 decimals; if the venue refuses the quantity for precision the order is retried with fewer decimals.
+- Exit: when the symbol's latest closed close falls back below its SMA24, sell the exact quantity held for that symbol (full close).
+- Otherwise hold. A position held in one symbol never blocks or triggers trades in another symbol.
 - Every order is tagged `client_order_id = mf1.<RACE_COMMIT8>.<n>` with n persisted in state.json beside the script (incremented before send so ids are never reused).
 
 ## Run
