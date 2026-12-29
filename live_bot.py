@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Conservative BTC-USD long/flat trend bot for make.fun predicted-crypto-week-02.
+"""Three-symbol spot long/flat trend bot for make.fun predicted-crypto-week-02.
 
-Strategy (spot only, no leverage, no perpetuals):
-  * Read closed 1-hour candles for BTC-USD from Kraken's public OHLC endpoint.
-  * Go long (spend at most 20% of account equity) when the latest closed candle
-    closes above the 24-candle simple moving average AND the 24-hour return is
-    positive.
-  * Close the whole position (sell the exact held quantity) when the latest
-    close falls back below the 24-candle moving average.
-  * Otherwise hold.
+Symbols (all crypto spot, no leverage, no perpetuals):
+  * BTC-USD  (Kraken pair XBTUSD)
+  * ETH-USD  (Kraken pair ETHUSD)
+  * SOL-USD  (Kraken pair SOLUSD)
+
+Strategy, same rule evaluated independently for each symbol every pass:
+  * Read closed 1-hour candles for the symbol from Kraken's public OHLC endpoint.
+  * Go long when the latest closed candle closes above its 24-candle simple
+    moving average AND its 24-hour return is positive. Buy size is 25% of
+    account equity (the platform cap per opening order):
+    qty = 0.25 * equity / last close, rounded down to the symbol's accepted
+    quantity precision (start at 6 decimals; if an order is refused for
+    precision, retry with fewer decimals).
+  * Close that symbol's position (sell the exact quantity held for that symbol)
+    when its latest close falls back below its 24-candle moving average.
+  * Otherwise hold. A position in one symbol never blocks or triggers trades in
+    another symbol.
 
 Every order carries client_order_id "mf1.<RACE_COMMIT8>.<n>" where n is a
 monotonically increasing counter persisted in state.json beside this script.
@@ -23,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import json
 import math
 import os
@@ -35,20 +45,31 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60"
+KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC?pair={pair}&interval=60"
 DEFAULT_API_BASE = "https://api.predicted.gg"
-SYMBOL = "BTC-USD"
 ASSET_CLASS = "crypto"
 TIME_IN_FORCE = "gtc"
 USER_AGENT = "predicted-crypto-week-02-live-bot"
 SMA_LEN = 24
 RET_LEN = 24
-MAX_BUY_FRAC = 0.20  # spend at most 20% of equity on one buy
+MAX_BUY_FRAC = 0.25  # spend at most 25% of equity on one buy (platform cap)
 MIN_ORDER_NOTIONAL = 1.0  # skip dust orders
 POLL_SECONDS = 60
 HTTP_TIMEOUT = 20
 KRAKEN_RETRIES = 3
 COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
+
+# (platform symbol, Kraken pair)
+SYMBOLS: tuple[tuple[str, str], ...] = (
+    ("BTC-USD", "XBTUSD"),
+    ("ETH-USD", "ETHUSD"),
+    ("SOL-USD", "SOLUSD"),
+)
+QTY_DECIMALS = 6  # first precision attempt; fewer decimals on precision refusal
+PRECISION_ATTEMPTS = tuple(range(QTY_DECIMALS, -1, -1))
+PRECISION_ERROR_HINTS = (
+    "precision", "decimal", "lot", "step", "increment", "too many", "scale",
+)
 
 STATE_PATH = Path(__file__).resolve().parent / "state.json"
 _stop = False
@@ -102,33 +123,34 @@ def api_call(api_base: str, api_key: str, path: str,
         raise RuntimeError(f"HTTP {exc.code} {path}: {body}") from exc
 
 
-def fetch_closes() -> tuple[list[float], int]:
-    """Closed 1h BTC-USD closes from Kraken (oldest first) plus the open time of
+def fetch_closes(pair: str) -> tuple[list[float], int]:
+    """Closed 1h closes for a Kraken pair (oldest first) plus the open time of
     the latest closed candle. Retries transient failures."""
+    url = KRAKEN_OHLC_URL.format(pair=pair)
     last_exc: Exception | None = None
     for attempt in range(1, KRAKEN_RETRIES + 1):
         try:
-            doc = http_json(KRAKEN_OHLC_URL)
+            doc = http_json(url)
             if doc.get("error"):
                 raise RuntimeError(f"Kraken error: {', '.join(doc['error'])}")
             result = doc.get("result") or {}
             rows = next((v for k, v in result.items() if k != "last" and isinstance(v, list)), None)
             if not rows or len(rows) < 2:
-                raise RuntimeError("Kraken returned no OHLC rows")
+                raise RuntimeError(f"Kraken returned no OHLC rows for {pair}")
             # Last row is the still-forming candle; drop it.
             closed = rows[:-1]
             good = [r for r in closed if len(r) > 4 and float(r[4]) > 0.0]
             closes = [float(r[4]) for r in good]
             if len(closes) < SMA_LEN + RET_LEN:
-                raise RuntimeError(f"not enough closed candles ({len(closes)})")
+                raise RuntimeError(f"not enough closed candles ({len(closes)}) for {pair}")
             last_closed_open = int(float(good[-1][0]))
             return closes, last_closed_open
         except (HTTPError, URLError, TimeoutError, ValueError, RuntimeError, OSError) as exc:
             last_exc = exc
-            log_err(f"Kraken fetch attempt {attempt}/{KRAKEN_RETRIES} failed: {exc}")
+            log_err(f"Kraken fetch {pair} attempt {attempt}/{KRAKEN_RETRIES} failed: {exc}")
             if attempt < KRAKEN_RETRIES:
                 time.sleep(2 * attempt)
-    raise RuntimeError(f"could not fetch Kraken OHLC: {last_exc}")
+    raise RuntimeError(f"could not fetch Kraken OHLC for {pair}: {last_exc}")
 
 
 # --------------------------------------------------------------------------
@@ -204,84 +226,90 @@ def extract_account(account: dict[str, Any]) -> tuple[float, float]:
     return equity, cash
 
 
+def _decimal_text(value: Any) -> str | None:
+    """Plain fixed-point decimal string for a quantity, or None if invalid.
+    Avoids scientific notation (e.g. 5e-05) that venues reject."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= 0:
+        return None
+    return f"{dec:f}"
+
+
 def extract_position(positions_doc: dict[str, Any], symbol: str) -> tuple[float, str]:
-    """(qty, qty_text) held in symbol, or (0.0, '0')."""
+    """(qty, qty_text) held in symbol, or (0.0, '0').
+
+    Tolerant of the positions payload shapes: a list under "items" or
+    "positions", or a dict keyed by symbol. Entries with qty null, 0 or
+    unparseable are treated as flat and never block another symbol.
+    """
     items = positions_doc.get("items")
-    if not isinstance(items, list):
+    if not isinstance(items, list) and not isinstance(items, dict):
         items = positions_doc.get("positions")
+    if isinstance(items, dict):
+        # Symbol-keyed map: {"BTC-USD": {"qty": "0.1"}} or {"BTC-USD": "0.1"}
+        entry = items.get(symbol)
+        if isinstance(entry, dict):
+            entry = entry.get("qty")
+        text = _decimal_text(entry)
+        return (float(text), text) if text else (0.0, "0")
     if not isinstance(items, list):
         return 0.0, "0"
     for item in items:
         if not isinstance(item, dict):
             continue
         if str(item.get("symbol")) == symbol:
-            raw = item.get("qty")
-            try:
-                qty = float(raw)
-            except (TypeError, ValueError):
-                qty = 0.0
-            if math.isfinite(qty) and qty > 0.0:
-                return qty, str(raw)
+            text = _decimal_text(item.get("qty"))
+            if text:
+                return float(text), text
     return 0.0, "0"
 
 
-def run_pass(dry_run: bool, state: dict[str, Any], api_base: str,
-             api_key: str, commit8: str) -> None:
-    closes, last_closed_open = fetch_closes()
-    age = time.time() - last_closed_open
-    signal, price, sma, ret24 = compute_signal(closes)
-    ctx = f"{SYMBOL} close={price:.2f} sma{SMA_LEN}={sma:.2f} ret24h={ret24 * 100:+.2f}% signal={signal}"
-    # The latest closed 1h candle should be at most ~2h old (it just closed,
-    # the current candle is still forming). Older means a stale feed: do not trade.
-    if age > 2 * 3600 + 300:
-        log_err(f"{ctx} stale feed: latest closed candle is {int(age)}s old; skipping pass")
-        return
+def buy_qty_text(budget: float, price: float, decimals: int) -> str | None:
+    """qty = budget / price rounded DOWN to `decimals` decimals, as a plain
+    decimal string, or None if the result is zero or unparseable."""
+    try:
+        price_d = Decimal(str(price))
+        if price_d <= 0:
+            return None
+        raw = Decimal(str(budget)) / price_d
+        qty = raw.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN)
+    except (InvalidOperation, ValueError):
+        return None
+    if qty <= 0:
+        return None
+    return f"{qty:f}"
 
-    if dry_run:
-        if signal == "long":
-            log(f"DRY-RUN {ctx} would BUY up to {int(MAX_BUY_FRAC * 100)}% equity")
-        elif signal == "exit":
-            log(f"DRY-RUN {ctx} would SELL any open position (qty held)")
-        else:
-            log(f"DRY-RUN {ctx} would HOLD")
-        return
 
-    account = api_call(api_base, api_key, "/v1/account")
-    equity, cash = extract_account(account if isinstance(account, dict) else {})
-    if equity <= 0.0:
-        log_err(f"{ctx} account equity unavailable/non-positive; skipping pass")
-        return
-    positions = api_call(api_base, api_key, "/v1/positions")
-    qty, qty_text = extract_position(positions if isinstance(positions, dict) else {}, SYMBOL)
+def is_precision_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(hint in low for hint in PRECISION_ERROR_HINTS)
 
-    if signal == "long" and qty <= 0.0:
-        notional = min(equity * MAX_BUY_FRAC, cash)
+
+def place_buy(api_base: str, api_key: str, commit8: str, state: dict[str, Any],
+              symbol: str, ctx: str, price: float, budget: float) -> float:
+    """Send a market buy for `budget` USD of symbol, retrying with fewer
+    quantity decimals if the venue refuses the quantity for precision.
+    Returns the USD notional actually spent (0.0 on failure/none)."""
+    for decimals in PRECISION_ATTEMPTS:
+        qty_text = buy_qty_text(budget, price, decimals)
+        if qty_text is None:
+            log(f"{ctx} BUY skipped: qty rounds to zero at {decimals} decimals (budget=${budget:.2f} price={price})")
+            return 0.0
+        notional = float(qty_text) * price
         if notional < MIN_ORDER_NOTIONAL:
-            log(f"{ctx} BUY skipped: cash/notional {notional:.2f} below minimum; equity={equity:.2f} cash={cash:.2f}")
-            return
+            log(f"{ctx} BUY skipped: notional ${notional:.2f} below minimum (qty={qty_text})")
+            return 0.0
         coid = next_client_order_id(state, commit8)
         order = {
             "client_order_id": coid,
-            "symbol": SYMBOL,
+            "symbol": symbol,
             "asset_class": ASSET_CLASS,
             "side": "buy",
-            "type": "market",
-            "notional": f"{notional:.2f}",
-            "time_in_force": TIME_IN_FORCE,
-        }
-        try:
-            resp = api_call(api_base, api_key, "/v1/orders", payload=order)
-        except Exception as exc:  # noqa: BLE001
-            log_err(f"{ctx} BUY order {coid} failed: {exc}")
-            return
-        log(f"{ctx} BUY notional=${notional:.2f} ({int(MAX_BUY_FRAC * 100)}% of equity={equity:.2f}) id={coid} resp={short_resp(resp)}")
-    elif signal == "exit" and qty > 0.0:
-        coid = next_client_order_id(state, commit8)
-        order = {
-            "client_order_id": coid,
-            "symbol": SYMBOL,
-            "asset_class": ASSET_CLASS,
-            "side": "sell",
             "type": "market",
             "qty": qty_text,
             "time_in_force": TIME_IN_FORCE,
@@ -289,12 +317,101 @@ def run_pass(dry_run: bool, state: dict[str, Any], api_base: str,
         try:
             resp = api_call(api_base, api_key, "/v1/orders", payload=order)
         except Exception as exc:  # noqa: BLE001
-            log_err(f"{ctx} SELL order {coid} failed: {exc}")
-            return
-        log(f"{ctx} SELL qty={qty_text} (full close) id={coid} resp={short_resp(resp)}")
-    else:
-        held = f"qty={qty_text}" if qty > 0.0 else "flat"
-        log(f"{ctx} HOLD ({held}, equity={equity:.2f}, cash={cash:.2f})")
+            if decimals > 0 and is_precision_error(str(exc)):
+                log_err(f"{ctx} BUY {coid} refused at {decimals} decimals (qty={qty_text}); retrying with fewer decimals: {exc}")
+                continue
+            log_err(f"{ctx} BUY order {coid} failed: {exc}")
+            return 0.0
+        log(f"{ctx} BUY qty={qty_text} (~${notional:.2f}, {int(MAX_BUY_FRAC * 100)}% of equity, {decimals}dp) id={coid} resp={short_resp(resp)}")
+        return notional
+    log_err(f"{ctx} BUY failed: all quantity precisions refused")
+    return 0.0
+
+
+def place_sell(api_base: str, api_key: str, commit8: str, state: dict[str, Any],
+               symbol: str, ctx: str, qty_text: str) -> bool:
+    coid = next_client_order_id(state, commit8)
+    order = {
+        "client_order_id": coid,
+        "symbol": symbol,
+        "asset_class": ASSET_CLASS,
+        "side": "sell",
+        "type": "market",
+        "qty": qty_text,
+        "time_in_force": TIME_IN_FORCE,
+    }
+    try:
+        resp = api_call(api_base, api_key, "/v1/orders", payload=order)
+    except Exception as exc:  # noqa: BLE001
+        log_err(f"{ctx} SELL order {coid} failed: {exc}")
+        return False
+    log(f"{ctx} SELL qty={qty_text} (full close) id={coid} resp={short_resp(resp)}")
+    return True
+
+
+def run_pass(dry_run: bool, state: dict[str, Any], api_base: str,
+             api_key: str, commit8: str) -> None:
+    # Gather market data for every symbol first; a stale or failed feed only
+    # skips that symbol, never the others.
+    market: list[tuple[str, list[float], int]] = []
+    for symbol, pair in SYMBOLS:
+        try:
+            closes, last_closed_open = fetch_closes(pair)
+        except Exception as exc:  # noqa: BLE001
+            log_err(f"{symbol} skipped this pass: {exc}")
+            continue
+        market.append((symbol, closes, last_closed_open))
+
+    if dry_run:
+        for symbol, closes, last_closed_open in market:
+            age = time.time() - last_closed_open
+            signal, price, sma, ret24 = compute_signal(closes)
+            ctx = f"{symbol} close={price:.2f} sma{SMA_LEN}={sma:.2f} ret24h={ret24 * 100:+.2f}% signal={signal}"
+            if age > 2 * 3600 + 300:
+                log_err(f"{ctx} stale feed: latest closed candle is {int(age)}s old; skipping")
+                continue
+            if signal == "long":
+                log(f"DRY-RUN {ctx} would BUY {int(MAX_BUY_FRAC * 100)}% of equity as qty={buy_qty_text(MAX_BUY_FRAC, price, QTY_DECIMALS)} per $1 of equity")
+            elif signal == "exit":
+                log(f"DRY-RUN {ctx} would SELL any open position (qty held)")
+            else:
+                log(f"DRY-RUN {ctx} would HOLD")
+        return
+
+    account = api_call(api_base, api_key, "/v1/account")
+    equity, cash = extract_account(account if isinstance(account, dict) else {})
+    if equity <= 0.0:
+        log_err("account equity unavailable/non-positive; skipping pass")
+        return
+    positions = api_call(api_base, api_key, "/v1/positions")
+    positions_doc = positions if isinstance(positions, dict) else {}
+
+    cash_left = cash
+    for symbol, closes, last_closed_open in market:
+        age = time.time() - last_closed_open
+        signal, price, sma, ret24 = compute_signal(closes)
+        ctx = f"{symbol} close={price:.4f} sma{SMA_LEN}={sma:.4f} ret24h={ret24 * 100:+.2f}% signal={signal}"
+        # The latest closed 1h candle should be at most ~2h old (it just closed,
+        # the current candle is still forming). Older means a stale feed: do not trade.
+        if age > 2 * 3600 + 300:
+            log_err(f"{ctx} stale feed: latest closed candle is {int(age)}s old; skipping symbol")
+            continue
+        qty, qty_text = extract_position(positions_doc, symbol)
+        if signal == "long" and qty <= 0.0:
+            # Cap by equity fraction AND by cash still unspent in this pass, so
+            # multiple symbols signalling long cannot over-commit the balance.
+            budget = min(equity * MAX_BUY_FRAC, cash_left)
+            if budget < MIN_ORDER_NOTIONAL:
+                log(f"{ctx} BUY skipped: cash/notional {budget:.2f} below minimum; equity={equity:.2f} cash_left={cash_left:.2f}")
+                continue
+            spent = place_buy(api_base, api_key, commit8, state, symbol, ctx, price, budget)
+            if spent > 0.0:
+                cash_left = max(0.0, cash_left - spent)
+        elif signal == "exit" and qty > 0.0:
+            place_sell(api_base, api_key, commit8, state, symbol, ctx, qty_text)
+        else:
+            held = f"qty={qty_text}" if qty > 0.0 else "flat"
+            log(f"{ctx} HOLD ({held}, equity={equity:.2f}, cash_left={cash_left:.2f})")
 
 
 def short_resp(resp: Any) -> str:
@@ -309,7 +426,7 @@ def short_resp(resp: Any) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="BTC-USD 1h SMA24 trend bot for predicted.gg")
+    parser = argparse.ArgumentParser(description="BTC/ETH/SOL-USD 1h SMA24 trend bot for predicted.gg")
     parser.add_argument("--once", action="store_true", help="run one pass and exit")
     parser.add_argument("--dry-run", action="store_true", help="read prices, print intent, do not call trading API")
     args = parser.parse_args()
@@ -331,7 +448,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
 
     state = load_state()
-    log(f"start bot symbol={SYMBOL} sma={SMA_LEN} max_buy_frac={MAX_BUY_FRAC} commit8={commit8} "
+    syms = ",".join(s for s, _ in SYMBOLS)
+    log(f"start bot symbols={syms} sma={SMA_LEN} max_buy_frac={MAX_BUY_FRAC} commit8={commit8} "
         f"order_counter={state['order_counter']} dry_run={args.dry_run} once={args.once}")
 
     while not _stop:
