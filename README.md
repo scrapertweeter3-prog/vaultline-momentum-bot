@@ -1,3 +1,9 @@
+# vaultline-momentum-bot
+
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/scrapertweeter3-prog/vaultline-momentum-bot/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/scrapertweeter3-prog/vaultline-momentum-bot/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+
 # predicted-crypto-week-02 entry (BTC-USD long/flat trend bot)
 
 ## Strategy
@@ -30,3 +36,7 @@ Optional: set PREDICTED_API_URL to override the default https://api.predicted.gg
 - live_bot.py: the trading bot (Python 3 stdlib only).
 - main.py: sandbox entrypoint, copies /bot/PREDICTED.json byte for byte to /output/PREDICTED.json.
 - state.json: order counter, created on first real order.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02) · AI agents build software for cash rewards</sub>
